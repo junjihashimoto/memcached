@@ -59,6 +59,10 @@ static void _start_write_event(struct mcp_backendconn_s *be);
 static void _stop_write_event(struct mcp_backendconn_s *be);
 static void _start_timeout_event(struct mcp_backendconn_s *be);
 static void _stop_timeout_event(struct mcp_backendconn_s *be);
+static void _start_probe_event(struct mcp_backendconn_s *be);
+static void _stop_probe_event(struct mcp_backendconn_s *be);
+static void _probe_handler(const int fd, const short which, void *arg);
+static void _schedule_next_probe(struct mcp_backendconn_s *be, bool success);
 static int proxy_backend_drive_machine(struct mcp_backendconn_s *be);
 
 /* Helper routines common to io_uring and libevent modes */
@@ -112,8 +116,15 @@ static int _proxy_beconn_checkconnect(struct mcp_backendconn_s *be) {
 // of sockets.
 struct mcp_backendconn_s *proxy_choose_beconn(mcp_backend_t *be) {
     struct mcp_backendconn_s *bec = &be->be[0];
+
+    // Skip TKO backends in single connection case
+    if (be->conncount == 1 && (bec->bad || bec->tko)) {
+        return NULL;
+    }
+
     if (be->conncount != 1) {
         int depth = INT_MAX;
+        bool found_healthy = false;
         // TODO: to computationally limit + ensure each connection stays
         // somewhat warm:
         // - remember idx of last conn used.
@@ -123,9 +134,10 @@ struct mcp_backendconn_s *proxy_choose_beconn(mcp_backend_t *be) {
         // is normally good; but sometimes bad if using stateful firewalls)
         for (int x = 0; x < be->conncount; x++) {
             struct mcp_backendconn_s *bec_i = &be->be[x];
-            if (bec_i->bad) {
+            if (bec_i->bad || bec_i->tko) {
                 continue;
             }
+            found_healthy = true;
             if (bec_i->depth == 0) {
                 bec = bec_i;
                 break;
@@ -133,6 +145,11 @@ struct mcp_backendconn_s *proxy_choose_beconn(mcp_backend_t *be) {
                 depth = bec_i->depth;
                 bec = bec_i;
             }
+        }
+
+        // If all connections are TKO or bad, return NULL
+        if (!found_healthy) {
+            return NULL;
         }
     }
 
@@ -238,6 +255,12 @@ static void _setup_backend(mcp_backend_t *be) {
         event_assign(&bec->main_event, bec->event_thread->base, mcmc_fd(bec->client), EV_WRITE|EV_TIMEOUT, _beconn_handler, bec);
         event_assign(&bec->write_event, bec->event_thread->base, mcmc_fd(bec->client), EV_WRITE|EV_TIMEOUT, _backend_handler, bec);
         event_assign(&bec->timeout_event, bec->event_thread->base, -1, EV_TIMEOUT, _backend_handler, bec);
+        event_assign(&bec->probe_event, bec->event_thread->base, -1, EV_TIMEOUT, _probe_handler, bec);
+
+        // Start continuous health checks if enabled
+        if (bec->tunables.enable_continuous_health_check) {
+            _start_probe_event(bec);
+        }
 
         if (status == MCMC_CONNECTING || status == MCMC_CONNECTED) {
             // if we're already connected for some reason, still push it
@@ -326,7 +349,8 @@ void proxy_run_backend_queue(be_head_t *head) {
         struct mcp_backendconn_s *bec = proxy_choose_beconn(be);
 
         int limit = be->tunables.backend_depth_limit;
-        if (bec->bad) {
+        if (!bec || bec->bad) {
+            // Backend is unavailable (all TKO) or bad
             // TODO: another counter for fast fails?
             _proxy_flush_backend_queue(be);
             continue;
@@ -458,6 +482,256 @@ static void _stop_timeout_event(struct mcp_backendconn_s *be) {
         return;
     }
     event_del(&be->timeout_event);
+}
+
+static void _start_probe_event(struct mcp_backendconn_s *be) {
+    // Skip if TKO disabled and continuous health check disabled
+    if (be->tunables.disable_tko && !be->tunables.enable_continuous_health_check) {
+        return;
+    }
+    
+    // Skip if not TKO and continuous health check disabled
+    if (!be->tko && !be->tunables.enable_continuous_health_check) {
+        return;
+    }
+
+    int pending = event_pending(&be->probe_event, EV_TIMEOUT, NULL);
+    if (pending != 0) {
+        return;
+    }
+
+    // Calculate time until next probe
+    struct timeval now, delay;
+    gettimeofday(&now, NULL);
+
+    if (be->tko) {
+        // TKO backend - use existing logic with exponential backoff
+        if (now.tv_sec > be->next_probe.tv_sec ||
+            (now.tv_sec == be->next_probe.tv_sec && now.tv_usec >= be->next_probe.tv_usec)) {
+            // Time for immediate probe
+            delay.tv_sec = 0;
+            delay.tv_usec = 1000; // 1ms minimum delay
+        } else {
+            // Calculate remaining time
+            delay.tv_sec = be->next_probe.tv_sec - now.tv_sec;
+            delay.tv_usec = be->next_probe.tv_usec - now.tv_usec;
+            if (delay.tv_usec < 0) {
+                delay.tv_sec--;
+                delay.tv_usec += 1000000;
+            }
+        }
+    } else {
+        // Healthy backend - use regular health check interval
+        uint32_t interval_ms = be->tunables.health_check_interval_ms;
+        delay.tv_sec = interval_ms / 1000;
+        delay.tv_usec = (interval_ms % 1000) * 1000;
+    }
+
+    event_add(&be->probe_event, &delay);
+}
+
+static void _stop_probe_event(struct mcp_backendconn_s *be) {
+    int pending = event_pending(&be->probe_event, EV_TIMEOUT, NULL);
+    if (pending == 0) {
+        return;
+    }
+    event_del(&be->probe_event);
+}
+
+// Health check probe handler - sends VERSION command to check backend health
+static void _probe_handler(const int fd, const short which, void *arg) {
+    struct mcp_backendconn_s *be = arg;
+
+    // Skip if both TKO and continuous health checks are disabled
+    if (be->tunables.disable_tko && !be->tunables.enable_continuous_health_check) {
+        return;
+    }
+    
+    // Skip if not TKO and continuous health check disabled
+    if (!be->tko && !be->tunables.enable_continuous_health_check) {
+        return;
+    }
+
+    // Skip if probe already in flight
+    if (be->probe_inflight) {
+        // Reschedule for next interval
+        _start_probe_event(be);
+        return;
+    }
+
+    // Mark probe as in flight
+    be->probe_inflight = true;
+    be->probe_count++;
+
+    P_DEBUG("%s: sending TKO probe to %s:%s\n", __func__,
+            be->be_parent->name, be->be_parent->port);
+
+    // Send VERSION command as health probe
+    const char *version_cmd = "version\r\n";
+    ssize_t len = strlen(version_cmd);
+
+    // Try to send the probe
+    ssize_t res = write(mcmc_fd(be->client), version_cmd, len);
+
+    if (res == -1 || res < len) {
+        // Probe failed to send
+        P_DEBUG("%s: probe send failed to %s:%s, rescheduling\n", __func__,
+                be->be_parent->name, be->be_parent->port);
+
+        be->probe_inflight = false;
+        _schedule_next_probe(be, false);
+    } else {
+        // Probe sent successfully, wait for response
+        // The response will be handled by the normal backend read handler
+        // and will call _handle_probe_response when the response comes back
+        P_DEBUG("%s: probe sent to %s:%s, awaiting response\n", __func__,
+                be->be_parent->name, be->be_parent->port);
+    }
+}
+
+// Schedule the next probe with exponential backoff
+static void _schedule_next_probe(struct mcp_backendconn_s *be, bool success) {
+    if (success) {
+        if (be->tko) {
+            // TKO backend recovered
+            be->tko = false;
+            be->tko_reason = TKO_NONE;
+            be->consecutive_failures = 0;
+            be->probe_count = 0;
+            be->probe_inflight = false;
+
+            // Calculate TKO duration
+            struct timeval now;
+            gettimeofday(&now, NULL);
+            long duration = now.tv_sec - be->tko_time.tv_sec;
+
+            // Log recovery
+            LOGGER_LOG(NULL, LOG_PROXYEVENTS, LOGGER_PROXY_BE_ERROR, NULL,
+                       "tko_recovered", be->be_parent->name, be->be_parent->port,
+                       be->be_parent->label, 0, NULL, 0, duration);
+        }
+        
+        be->probe_inflight = false;
+        
+        // Continue continuous health checks if enabled
+        if (be->tunables.enable_continuous_health_check) {
+            _start_probe_event(be);
+        } else {
+            _stop_probe_event(be);
+        }
+        return;
+    }
+
+    // Failed probe
+    be->probe_inflight = false;
+    
+    if (!be->tko) {
+        // Healthy backend failed health check - mark as TKO
+        be->tko = true;
+        be->tko_reason = TKO_SOFT;
+        gettimeofday(&be->tko_time, NULL);
+        be->consecutive_failures = 1;
+        be->probe_count = 0;
+        
+        // Log TKO event from health check failure
+        LOGGER_LOG(NULL, LOG_PROXYEVENTS, LOGGER_PROXY_BE_ERROR, NULL,
+                   "tko_health_check", be->be_parent->name, be->be_parent->port,
+                   be->be_parent->label, 0, NULL, 0, 0);
+        
+        STAT_INCR(be->event_thread->ctx, backend_marked_tko, 1);
+    }
+    
+    // Schedule next probe with exponential backoff for TKO backends
+    struct timeval now;
+    gettimeofday(&now, NULL);
+
+    // Calculate time since TKO
+    long seconds_tko = now.tv_sec - be->tko_time.tv_sec;
+
+    // Exponential backoff calculation (1.5x every 10 seconds)
+    uint32_t delay_ms = be->tunables.probe_delay_ms;
+    while (seconds_tko > 10 && delay_ms < be->tunables.probe_delay_max_ms) {
+        delay_ms = (delay_ms * 3) / 2; // 1.5x backoff
+        seconds_tko -= 10;
+
+        if (delay_ms > be->tunables.probe_delay_max_ms) {
+            delay_ms = be->tunables.probe_delay_max_ms;
+            break;
+        }
+    }
+
+    // Set next probe time
+    be->next_probe = now;
+    be->next_probe.tv_sec += delay_ms / 1000;
+    be->next_probe.tv_usec += (delay_ms % 1000) * 1000;
+    if (be->next_probe.tv_usec >= 1000000) {
+        be->next_probe.tv_sec++;
+        be->next_probe.tv_usec -= 1000000;
+    }
+
+    // Schedule next probe
+    _start_probe_event(be);
+}
+
+// TKO (Technical Knockout) failure handling
+static void _handle_tko_failure(struct mcp_backendconn_s *be, enum proxy_be_failures err) {
+    // Skip if TKO is disabled
+    if (be->tunables.disable_tko) {
+        return;
+    }
+
+    bool should_tko = false;
+    enum mcp_tko_type tko_type = TKO_NONE;
+
+    // Check for hard TKO conditions
+    switch (err) {
+        case P_BE_FAIL_CONNECTING:
+        case P_BE_FAIL_CONNTIMEOUT:
+            should_tko = true;
+            tko_type = TKO_HARD;
+            break;
+        case P_BE_FAIL_TIMEOUT:
+            // Soft TKO - count consecutive failures
+            be->consecutive_failures++;
+            if (be->consecutive_failures >= be->tunables.failures_until_tko) {
+                should_tko = true;
+                tko_type = TKO_SOFT;
+            }
+            break;
+        default:
+            // Reset consecutive failures for other error types
+            be->consecutive_failures = 0;
+            break;
+    }
+
+    // Mark backend as TKO if needed
+    if (should_tko && !be->tko) {
+        be->tko = true;
+        be->tko_reason = tko_type;
+        gettimeofday(&be->tko_time, NULL);
+        be->next_probe = be->tko_time;
+
+        // Add initial probe delay
+        uint32_t delay_ms = be->tunables.probe_delay_ms;
+        be->next_probe.tv_sec += delay_ms / 1000;
+        be->next_probe.tv_usec += (delay_ms % 1000) * 1000;
+        if (be->next_probe.tv_usec >= 1000000) {
+            be->next_probe.tv_sec++;
+            be->next_probe.tv_usec -= 1000000;
+        }
+        be->probe_count = 0;
+
+        // Log TKO event
+        const char *tko_text = tko_type == TKO_HARD ? "tko_hard" : "tko_soft";
+        LOGGER_LOG(NULL, LOG_PROXYEVENTS, LOGGER_PROXY_BE_ERROR, NULL,
+                   tko_text, be->be_parent->name, be->be_parent->port,
+                   be->be_parent->label, be->consecutive_failures, NULL, 0, 0);
+
+        STAT_INCR(be->event_thread->ctx, backend_marked_tko, 1);
+
+        // Start probe timer
+        _start_probe_event(be);
+    }
 }
 
 static void _drive_machine_next(struct mcp_backendconn_s *be, io_pending_proxy_t *p) {
@@ -866,6 +1140,9 @@ static void _backend_flap_check(struct mcp_backendconn_s *be, enum proxy_be_fail
 // should be fixed as they're figured out.
 // _must_ be called from within the event thread.
 static void _reset_bad_backend(struct mcp_backendconn_s *be, enum proxy_be_failures err) {
+    // Handle TKO logic first
+    _handle_tko_failure(be, err);
+
     io_pending_proxy_t *io = NULL;
     P_DEBUG("%s: resetting bad backend: [fd: %d] %s\n", __func__, mcmc_fd(be->client), proxy_be_failure_text[err]);
     // Can't use STAILQ_FOREACH() since r_io_p() free's the current
@@ -910,6 +1187,7 @@ static void _reset_bad_backend(struct mcp_backendconn_s *be, enum proxy_be_failu
     _stop_write_event(be);
     _stop_main_event(be);
     _stop_timeout_event(be);
+    _stop_probe_event(be);
     mcp_tls_shutdown(be);
     mcmc_disconnect(be->client);
     // we leave the main event alone, because be_failed() always overwrites.
@@ -1104,10 +1382,27 @@ static void proxy_bevalidate_tls_handler(const int fd, const short which, void *
                 return;
             }
 
+            // Check if this was a TKO probe response
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe succeeded for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, true); // Success - backend recovered
+                return;
+            }
+
             be->validating = false;
             be->rbufused = 0;
         } else if (read == 0) {
             // not connected or error.
+            // Check if this was a probe failure
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe failed (disconnected) for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, false); // Failed probe
+                return;
+            }
             _reset_bad_backend(be, P_BE_FAIL_DISCONNECTED);
             return;
         } else if (read == MCP_TLS_NEEDIO) {
@@ -1149,6 +1444,31 @@ static void proxy_bevalidate_tls_handler(const int fd, const short which, void *
         }
         be->bad = false;
         be->failed_count = 0;
+
+        // Handle TKO recovery on successful connection
+        if (be->tko) {
+            be->tko = false;
+            be->tko_reason = TKO_NONE;
+            be->consecutive_failures = 0;
+            be->probe_count = 0;
+            be->probe_inflight = false;
+
+            // Stop probe timer
+            _stop_probe_event(be);
+
+            // Calculate TKO duration
+            struct timeval now;
+            gettimeofday(&now, NULL);
+            long duration = now.tv_sec - be->tko_time.tv_sec;
+
+            // Log recovery
+            LOGGER_LOG(NULL, LOG_PROXYEVENTS, LOGGER_PROXY_BE_ERROR, NULL,
+                       "tko_recovered", be->be_parent->name, be->be_parent->port,
+                       be->be_parent->label, 0, NULL, 0, duration);
+        } else {
+            // Reset consecutive failures on any success
+            be->consecutive_failures = 0;
+        }
     }
 }
 
@@ -1274,10 +1594,27 @@ static void proxy_beconn_handler(const int fd, const short which, void *arg) {
                 return;
             }
 
+            // Check if this was a TKO probe response
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe succeeded for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, true); // Success - backend recovered
+                return;
+            }
+
             be->validating = false;
             be->rbufused = 0;
         } else if (read == 0) {
             // not connected or error.
+            // Check if this was a probe failure
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe failed (disconnected) for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, false); // Failed probe
+                return;
+            }
             _reset_bad_backend(be, P_BE_FAIL_DISCONNECTED);
             return;
         } else if (read == -1) {
@@ -1319,6 +1656,31 @@ static void proxy_beconn_handler(const int fd, const short which, void *arg) {
         }
         be->bad = false;
         be->failed_count = 0;
+
+        // Handle TKO recovery on successful connection
+        if (be->tko) {
+            be->tko = false;
+            be->tko_reason = TKO_NONE;
+            be->consecutive_failures = 0;
+            be->probe_count = 0;
+            be->probe_inflight = false;
+
+            // Stop probe timer
+            _stop_probe_event(be);
+
+            // Calculate TKO duration
+            struct timeval now;
+            gettimeofday(&now, NULL);
+            long duration = now.tv_sec - be->tko_time.tv_sec;
+
+            // Log recovery
+            LOGGER_LOG(NULL, LOG_PROXYEVENTS, LOGGER_PROXY_BE_ERROR, NULL,
+                       "tko_recovered", be->be_parent->name, be->be_parent->port,
+                       be->be_parent->label, 0, NULL, 0, duration);
+        } else {
+            // Reset consecutive failures on any success
+            be->consecutive_failures = 0;
+        }
     }
 }
 
@@ -1357,6 +1719,14 @@ static void proxy_backend_tls_handler(const int fd, const short which, void *arg
             }
         } else if (read == 0) {
             // not connected or error.
+            // Check if this was a probe failure
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe failed (disconnected) for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, false); // Failed probe
+                return;
+            }
             _reset_bad_backend(be, P_BE_FAIL_DISCONNECTED);
             return;
         } else if (read == MCP_TLS_NEEDIO) {
@@ -1419,6 +1789,14 @@ static void proxy_backend_handler(const int fd, const short which, void *arg) {
             }
         } else if (read == 0) {
             // not connected or error.
+            // Check if this was a probe failure
+            if (be->probe_inflight) {
+                be->probe_inflight = false;
+                P_DEBUG("%s: TKO probe failed (disconnected) for %s:%s\n", __func__,
+                        be->be_parent->name, be->be_parent->port);
+                _schedule_next_probe(be, false); // Failed probe
+                return;
+            }
             _reset_bad_backend(be, P_BE_FAIL_DISCONNECTED);
             return;
         } else if (read == -1) {

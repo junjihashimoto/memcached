@@ -152,6 +152,7 @@ struct proxy_global_stats {
     uint64_t backend_total;
     uint64_t backend_marked_bad; // backend set to autofail
     uint64_t backend_failed; // an error caused a backend reset
+    uint64_t backend_marked_tko; // backend marked as TKO
     uint64_t request_failed_depth; // requests fast-failed due to be depth
 };
 
@@ -166,6 +167,12 @@ struct proxy_tunables {
     int backend_depth_limit; // requests fast fail once depth over this limit
     int backend_failure_limit;
     int max_ustats; // limit the ustats index.
+    uint32_t failures_until_tko; // failures before marking TKO (default: 3)
+    uint32_t probe_delay_ms; // initial probe delay in milliseconds (default: 10000)
+    uint32_t probe_delay_max_ms; // max probe delay in milliseconds (default: 60000)
+    uint32_t health_check_interval_ms; // continuous health check interval (default: 30000)
+    bool disable_tko; // disable TKO tracking
+    bool enable_continuous_health_check; // enable proactive health checking
     bool tcp_keepalive;
     bool use_iothread; // default for using the bg io thread.
     bool use_tls; // whether or not be should use TLS
@@ -261,6 +268,12 @@ enum mcp_backend_states {
     mcp_backend_next_close, // complete current request, then close socket
 };
 
+enum mcp_tko_type {
+    TKO_NONE = 0,
+    TKO_SOFT,
+    TKO_HARD
+};
+
 typedef struct mcp_cron_s mcp_cron_t;
 typedef struct mcp_backend_wrap_s mcp_backend_wrap_t;
 typedef struct mcp_backend_label_s mcp_backend_label_t;
@@ -337,6 +350,7 @@ struct mcp_backendconn_s {
     struct event main_event; // libevent: changes role, mostly for main read events
     struct event write_event; // libevent: only used when socket wbuf full
     struct event timeout_event; // libevent: alarm for pending reads
+    struct event probe_event; // libevent: TKO health check probe timer
     struct proxy_tunables tunables;
     struct timeval last_failed; // time the backend was last reset.
     enum mcp_backend_states state; // readback state machine
@@ -344,6 +358,13 @@ struct mcp_backendconn_s {
     bool connecting; // in the process of an asynch connection.
     bool validating; // in process of validating a new backend connection.
     bool can_write; // recently got a WANT_WRITE or are connecting.
+    bool tko; // backend is in TKO state
+    uint32_t consecutive_failures; // current failure count for soft TKO
+    struct timeval tko_time; // when marked TKO
+    struct timeval next_probe; // next health check time
+    enum mcp_tko_type tko_reason; // type of TKO
+    uint32_t probe_count; // number of probes sent
+    bool probe_inflight; // probe request currently in progress
     bool bad; // timed out, marked as bad.
 #ifndef PROXY_TLS
     bool ssl;

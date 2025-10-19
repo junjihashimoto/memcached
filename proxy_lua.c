@@ -523,6 +523,69 @@ static int mcplib_backend(lua_State *L) {
             }
         }
         lua_pop(L, 1);
+
+        // TKO configuration options
+        if (lua_getfield(L, 1, "failuresuntiltko") != LUA_TNIL) {
+            int failures = luaL_checkinteger(L, -1);
+            if (failures < 0) {
+                proxy_lua_error(L, "failuresuntiltko must be >= 0");
+                return 0;
+            }
+            be->tunables.failures_until_tko = failures;
+        } else {
+            be->tunables.failures_until_tko = 3; // default
+        }
+        lua_pop(L, 1);
+
+        if (lua_getfield(L, 1, "probedelayms") != LUA_TNIL) {
+            int delay = luaL_checkinteger(L, -1);
+            if (delay < 0) {
+                proxy_lua_error(L, "probedelayms must be >= 0");
+                return 0;
+            }
+            be->tunables.probe_delay_ms = delay;
+        } else {
+            be->tunables.probe_delay_ms = 10000; // default 10 seconds
+        }
+        lua_pop(L, 1);
+
+        if (lua_getfield(L, 1, "probedelaymaxms") != LUA_TNIL) {
+            int delay_max = luaL_checkinteger(L, -1);
+            if (delay_max < 0) {
+                proxy_lua_error(L, "probedelaymaxms must be >= 0");
+                return 0;
+            }
+            be->tunables.probe_delay_max_ms = delay_max;
+        } else {
+            be->tunables.probe_delay_max_ms = 60000; // default 60 seconds
+        }
+        lua_pop(L, 1);
+
+        if (lua_getfield(L, 1, "disabletko") != LUA_TNIL) {
+            be->tunables.disable_tko = lua_toboolean(L, -1);
+        } else {
+            be->tunables.disable_tko = false; // default enabled
+        }
+        lua_pop(L, 1);
+
+        if (lua_getfield(L, 1, "healthcheckintervalms") != LUA_TNIL) {
+            int interval = luaL_checkinteger(L, -1);
+            if (interval < 1000) {
+                proxy_lua_error(L, "healthcheckintervalms must be >= 1000ms");
+                return 0;
+            }
+            be->tunables.health_check_interval_ms = interval;
+        } else {
+            be->tunables.health_check_interval_ms = 30000; // default 30 seconds
+        }
+        lua_pop(L, 1);
+
+        if (lua_getfield(L, 1, "enablecontinuoushealthcheck") != LUA_TNIL) {
+            be->tunables.enable_continuous_health_check = lua_toboolean(L, -1);
+        } else {
+            be->tunables.enable_continuous_health_check = true; // default enabled
+        }
+        lua_pop(L, 1);
     } else {
         label = luaL_checklstring(L, 1, &llen);
         name = luaL_checklstring(L, 2, &nlen);

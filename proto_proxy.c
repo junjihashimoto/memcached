@@ -277,6 +277,13 @@ void process_proxy_stats(void *arg, ADD_STAT add_stats, void *c) {
     APPEND_STAT("cmd_prepend", "%llu", (unsigned long long)istats.counters[CMD_PREPEND]);
     APPEND_STAT("cmd_delete", "%llu", (unsigned long long)istats.counters[CMD_DELETE]);
     APPEND_STAT("cmd_replace", "%llu", (unsigned long long)istats.counters[CMD_REPLACE]);
+
+    // Add global TKO stats
+    STAT_L(ctx);
+    APPEND_STAT("backend_marked_tko", "%llu", (unsigned long long)ctx->global_stats.backend_marked_tko);
+    APPEND_STAT("backend_marked_bad", "%llu", (unsigned long long)ctx->global_stats.backend_marked_bad);
+    APPEND_STAT("backend_failed", "%llu", (unsigned long long)ctx->global_stats.backend_failed);
+    STAT_UL(ctx);
 }
 
 void process_proxy_funcstats(void *arg, ADD_STAT add_stats, void *c) {
@@ -376,6 +383,13 @@ void *proxy_init(bool use_uring, bool proxy_memprofile) {
     ctx->tunables.max_ustats = MAX_USTATS_DEFAULT;
     ctx->tunables.use_iothread = false;
     ctx->tunables.use_tls = false;
+    // TKO defaults
+    ctx->tunables.failures_until_tko = 3;
+    ctx->tunables.probe_delay_ms = 10000;
+    ctx->tunables.probe_delay_max_ms = 60000;
+    ctx->tunables.health_check_interval_ms = 30000; // 30 seconds
+    ctx->tunables.disable_tko = false;
+    ctx->tunables.enable_continuous_health_check = true; // Enable by default
 
     STAILQ_INIT(&ctx->manager_head);
     lua_State *L = NULL;
